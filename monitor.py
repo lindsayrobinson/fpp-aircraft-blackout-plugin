@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
 
 from public_export import PUBLIC_DEFAULTS, PublicPublisher, validate_public_settings, finite
-from notifications import NOTIFICATION_DEFAULTS, FaultNotifier, validate_notifications
+from notifications import DEVICE_START_GRACE_SECONDS, NOTIFICATION_DEFAULTS, FaultNotifier, validate_notifications
 from daily_reset import DAILY_DEFAULTS, DailyReset, validate_daily_reset
 
 MAX_CHANNEL = 8192 * 1024
@@ -245,6 +245,9 @@ class App:
         self.config_path = self.directory / 'aircraft-blackout.json'
         self.native_path = self.directory / 'aircraft-blackout.native'
         self.boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        self.startup_reset_record = self.runtime / "startup-reset-boot"
+        self.startup_reset_done = (self.startup_reset_record.exists() and
+                                   self.startup_reset_record.read_text().strip() == self.boot_id)
         self.detector = Detector()
         self.fault_path = self.directory / 'aircraft-blackout.fault'
         self.persisted_fault = self.fault_path.exists()
@@ -272,6 +275,21 @@ class App:
             self.detector.acknowledge()
             LOG.info('Fault acknowledgement requested; next receiver poll must permit reset')
             return True
+
+    def acknowledge_startup_fault(self, uptime):
+        if self.startup_reset_done or uptime < DEVICE_START_GRACE_SECONDS:
+            return False
+        self.startup_reset_done = True
+        try:
+            atomic_write(self.startup_reset_record, self.boot_id + '\n', 0o600)
+        except OSError:
+            LOG.exception('Startup fault acknowledgement skipped: unable to save boot record')
+            return False
+        try:
+            return self.acknowledge()
+        except ValueError:
+            LOG.info('Startup fault acknowledgement refused; receiver or aircraft checks failed')
+            return False
 
     def publish(self, permit, persistent=False):
         c = self.config
@@ -337,8 +355,10 @@ class App:
                                aircraft_counts=copy.deepcopy(self.detector.aircraft_counts) if receiver_ok else dict(received=0, inside=0), enforcement=c['enforce'], fault_latched=self.detector.fault_latched, receiver_ok=receiver_ok)
             if reason != previous and not reason.startswith('Clear hold:'):
                 LOG.info('%s', reason)
-            self.notifier.observe(self.status, c, self.detector.fault_generation,
-                                  self.detector.fault_active, boottime_ms() / 1000)
+            uptime = boottime_ms() / 1000
+            if not self.acknowledge_startup_fault(uptime):
+                self.notifier.observe(self.status, c, self.detector.fault_generation,
+                                      self.detector.fault_active, uptime)
             self.daily_reset.tick()
 
     def snapshot(self):
