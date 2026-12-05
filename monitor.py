@@ -18,12 +18,14 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
 
 from public_export import PUBLIC_DEFAULTS, PublicPublisher, validate_public_settings, finite
+from notifications import NOTIFICATION_DEFAULTS, FaultNotifier, validate_notifications
+from daily_reset import DAILY_DEFAULTS, DailyReset, validate_daily_reset
 
 MAX_CHANNEL = 8192 * 1024
 DEFAULT = dict(receiver_url='', latitude=None, longitude=None, radius_km=15.0,
                clear_delay_s=60.0, max_feed_age_s=5.0, max_position_age_s=5.0,
                blackout_on_stale_positions=True, ignore_aircraft_without_position=False,
-               enforce=False, manual_blackout=False, channels=[], **PUBLIC_DEFAULTS)
+               enforce=False, manual_blackout=False, channels=[], **PUBLIC_DEFAULTS, **NOTIFICATION_DEFAULTS, **DAILY_DEFAULTS)
 LOG = logging.getLogger('aircraft-blackout')
 
 
@@ -87,6 +89,8 @@ def validate(raw):
     if c['enforce'] and (not c['channels'] or not c['receiver_url'] or c['latitude'] is None or c['longitude'] is None):
         raise ValueError('Set receiver URL, display coordinates and blackout channels before enabling enforcement')
     validate_public_settings(c)
+    validate_notifications(c)
+    validate_daily_reset(c)
     return c
 
 
@@ -102,6 +106,7 @@ class Detector:
         self.hazards = set()
         self.clear_since = None
         self.fault_latched = False
+        self.fault_active = False
         self.fault_generation = 0
         self.pending_ack = None
         self.last_feed_now = None
@@ -115,6 +120,7 @@ class Detector:
         if not self.fault_latched:
             self.fault_generation += 1
         self.fault_latched = True
+        self.fault_active = True
         self.clear_since = None
         self.latest_blocked = True
         self.can_ack = False
@@ -125,6 +131,7 @@ class Detector:
         self.pending_ack = self.fault_generation
 
     def evaluate(self, feed, c, wall, mono):
+        self.fault_active = False
         if not isinstance(feed, dict) or not isinstance(feed.get('aircraft'), list):
             raise ValueError('Missing aircraft list')
         stamp = number(feed.get('now'), 'feed timestamp', 0, 1e12)
@@ -239,6 +246,10 @@ class App:
         self.native_path = self.directory / 'aircraft-blackout.native'
         self.boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         self.detector = Detector()
+        self.fault_path = self.directory / 'aircraft-blackout.fault'
+        self.persisted_fault = self.fault_path.exists()
+        if self.persisted_fault:
+            self.detector.fault()
         self.config = validate(json.loads(self.config_path.read_text())) if self.config_path.exists() else copy.deepcopy(DEFAULT)
         self.status = dict(blocked=True, reason='Starting', aircraft=[])
         key_path = self.directory / 'aircraft-blackout.key'
@@ -247,7 +258,20 @@ class App:
         self.key = key_path.read_text().strip()
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
         self.public_publisher = PublicPublisher(self)
+        self.notifier = FaultNotifier(self)
+        self.daily_reset = DailyReset(self, atomic_write)
         self.publish(False, persistent=True)
+
+    def acknowledge(self):
+        with self.lock:
+            if not self.detector.fault_latched:
+                return False
+            age = time.time() - self.status.get('updated', 0)
+            if not self.detector.can_ack or not self.status.get('receiver_ok') or not 0 <= age < 3:
+                raise ValueError('Wait for fresh receiver data without active or unknown-position aircraft before acknowledging')
+            self.detector.acknowledge()
+            LOG.info('Fault acknowledgement requested; next receiver poll must permit reset')
+            return True
 
     def publish(self, permit, persistent=False):
         c = self.config
@@ -265,6 +289,8 @@ class App:
             self.config = c
             # A settings change revokes permission and restarts the full clear hold.
             self.detector.clear_since = None
+            self.detector.pending_ack = None
+            self.detector.can_ack = False
             self.publish(False, persistent=True)
             self.status = dict(blocked=True, reason='Settings changed; checking receiver', aircraft=[])
         LOG.info('Settings changed; enforcement=%s, channels=%d', c['enforce'], len(c['channels']))
@@ -293,23 +319,35 @@ class App:
                 blocked, reason, aircraft = self.detector.evaluate(feed, c, time.time(), time.monotonic())
                 receiver_ok = True
             except Exception as exc:
+                self.detector.pending_ack = None
                 self.detector.fault()
                 receiver_ok = False
                 blocked, reason, aircraft = True, 'Receiver fault: '+str(exc), []
             if c['manual_blackout']:
                 blocked, reason = True, 'Manual blackout'
+            if self.persisted_fault != self.detector.fault_latched:
+                if self.detector.fault_latched:
+                    atomic_write(self.fault_path, 'latched\n', 0o600)
+                else:
+                    self.fault_path.unlink(missing_ok=True)
+                self.persisted_fault = self.detector.fault_latched
             self.publish(not blocked)
             previous = self.status.get('reason')
             self.status = dict(blocked=blocked, reason=reason, aircraft=aircraft, updated=time.time(),
                                aircraft_counts=copy.deepcopy(self.detector.aircraft_counts) if receiver_ok else dict(received=0, inside=0), enforcement=c['enforce'], fault_latched=self.detector.fault_latched, receiver_ok=receiver_ok)
             if reason != previous and not reason.startswith('Clear hold:'):
                 LOG.info('%s', reason)
+            self.notifier.observe(self.status, c, self.detector.fault_generation,
+                                  self.detector.fault_active, boottime_ms() / 1000)
+            self.daily_reset.tick()
 
     def snapshot(self):
         with self.lock:
             s = copy.deepcopy(self.status)
             s['config'] = copy.deepcopy(self.config)
             s['public_push'] = self.public_publisher.snapshot()
+            s['notification'] = self.notifier.snapshot()
+            s['daily_reset'] = self.daily_reset.snapshot()
             s['can_acknowledge'] = self.detector.can_ack
             s['acknowledge_reason'] = self.detector.acknowledge_reason
             try:
@@ -362,10 +400,7 @@ def serve(app, host, port):
                         c['manual_blackout'] = raw['blackout']
                         app.save(c)
                 elif self.path == '/api/acknowledge':
-                    with app.lock:
-                        if not app.detector.can_ack:
-                            raise ValueError('Wait for fresh receiver data without active or unknown-position aircraft before acknowledging')
-                        app.detector.acknowledge()
+                    app.acknowledge()
                 else:
                     self.reply(404, {'error':'Not found'}); return
                 self.reply(200, {'ok':True})
@@ -373,6 +408,7 @@ def serve(app, host, port):
                 self.reply(400, {'error':str(exc)})
     server = ThreadingHTTPServer((host, port), Handler)
     app.public_publisher.start()
+    app.notifier.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -382,6 +418,7 @@ def serve(app, host, port):
             time.sleep(max(.05, 1-(time.monotonic()-start)))
     finally:
         app.public_publisher.stop.set()
+        app.notifier.stop.set()
         with app.lock: app.publish(False)
         server.shutdown()
 

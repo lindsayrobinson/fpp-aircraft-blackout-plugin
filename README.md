@@ -43,7 +43,7 @@ For a fresh installation, stop the show and secure the fixtures independently. S
 
 ```bash
 cd /home/fpp/media/plugins
-git clone https://github.com/lindsayrobinson/fpp-aircraft-blackout.git
+git clone https://github.com/lindsayrobinson/fpp-aircraft-blackout-plugin.git
 cd fpp-aircraft-blackout
 sudo bash scripts/fpp_install.sh
 ```
@@ -103,6 +103,22 @@ The **Request blackout for aircraft with no usable coordinates** checkbox is ena
 8. Verify the panel reports the native hook heartbeat, channel count and increasing frame count while a sequence plays. A heartbeat alone does not prove that DMX reaches the lights.
 
 Both manual and automatic output overrides require enforcement to be enabled. Disabling enforcement deliberately removes this plugin's output protection. Changing settings revokes clear permission and restarts the clear delay. Settings are applied within the native reader's approximately 100 ms cycle.
+
+## Daily fault reset and FPP schedule command
+
+The Aircraft Blackout panel has **Enable daily fault reset** and an editable **Daily reset time (Brisbane time)**. The default time is 17:55; daily reset is disabled on upgrade until enabled and saved. The monitor attempts acknowledgement once during that minute each day. It records the attempt privately so a service restart or clock rollback does not repeat it. If the device is off for that minute, no delayed catch-up reset occurs. A refused reset is not retried later that day. The panel reports the most recent attempt.
+
+This acknowledges a recovered receiver/lost-track fault only. It requires a fresh successful poll without blocking aircraft; the next receiver poll rechecks conditions. The full configured clear hold still applies. Manual blackout, enforcement, channels, radius and aircraft ignore preferences are unchanged. A receiver error cancels an in-flight acknowledgement. Fault latches now survive monitor/device restarts.
+
+For custom FPP Scheduler or playlist commands, the installer supplies **Run Script → AircraftBlackout-ResetFault.sh**. Disable the panel's daily reset if using an FPP schedule for the same purpose. The script exits nonzero when acknowledgement is refused or the monitor is unavailable; with no fault it succeeds without changing anything. It reads the existing private credential locally and never prints it. Uninstalling the plugin leaves the helper inert: it reports the unavailable monitor.
+
+## Fault notifications
+
+Enable **Send a notification after three failed fault checks**, choose **JSON webhook** for Make, enter the HTTPS webhook URL and save. Optional bearer-token authentication is supported. Alternatively choose **ntfy** with an HTTPS topic URL and optional access token. URLs and credentials remain in the private mode-0600 plugin settings and are excluded from the public dashboard.
+
+An active fault queues one alert per latch after three consecutive failed checks, with 30 seconds between counted checks. The first failure counts immediately, so a persistent fault queues its alert after about 60 seconds. Notification is held until the FPP device has been up for at least 300 seconds. Fault checks count during that period and recovery resets the count. Restarting the monitor does not restart the device grace period. Receiver polling continues at its normal rate, blackout starts immediately, and acknowledgement rules still apply. Ordinary aircraft entering the zone and manual blackouts do not trigger alerts. HTTPS delivery uses certificate verification, no redirects or proxies, a five-second request timeout, and a separate worker. Failed sends are attempted up to three times, 30 seconds apart; a bounded in-memory queue protects monitoring during delivery failures. Ambiguous network failures can cause duplicate deliveries; Make can deduplicate using `occurred_at` and `fault_generation`. Pending alerts are not durable across restart, and an ongoing fault starts a fresh three-check count on restart. Monitor/device shutdown needs an external availability check.
+
+Webhook payload fields are `event` (`aircraft_blackout_fault`), `title`, `message`, `reason_code` (`receiver_fault` or `position_fault`), `occurred_at` (Unix timestamp), `enforcement_enabled`, and `fault_generation`. No coordinates, local receiver URL, raw error details or upload credentials are sent. The panel reports service acceptance separately from delivery failure; acceptance is not proof of SMS/email delivery. Connect the webhook to the desired notification action in Make.
 
 ## Commissioning checklist
 
