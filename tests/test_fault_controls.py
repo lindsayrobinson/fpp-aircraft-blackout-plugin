@@ -152,6 +152,16 @@ class FaultControlTests(unittest.TestCase):
         n.observe(self.event(), self.app.config, 1, True, 300)
         self.assertEqual(n.pending.qsize(), 1)
 
+    def test_startup_acknowledgement_runs_once_per_boot(self):
+        self.healthy_fault()
+        self.assertFalse(self.app.acknowledge_startup_fault(299.999))
+        self.assertIsNone(self.app.detector.pending_ack)
+        self.assertTrue(self.app.acknowledge_startup_fault(300))
+        self.assertIsNotNone(self.app.detector.pending_ack)
+        restarted = m.App(self.app.directory, self.app.runtime)
+        self.assertTrue(restarted.startup_reset_done)
+        self.assertFalse(restarted.acknowledge_startup_fault(301))
+
     def test_fault_cleared_during_startup_grace_does_not_alert(self):
         n = self.enable_notifications()
         for uptime in (10, 40, 70):
