@@ -34,6 +34,14 @@ PrivateTmp=true
 WantedBy=multi-user.target
 UNIT
 chmod +x "$PLUGIN_DIR/callbacks.sh" "$PLUGIN_DIR/scripts/"*.sh
+install -d -o fpp -g fpp -m 0755 /home/fpp/media/scripts
+RESET_SCRIPT=/home/fpp/media/scripts/AircraftBlackout-ResetFault.sh
+# Do not silently replace an owner's different script with the same name.
+if [[ -e "$RESET_SCRIPT" ]] && ! cmp -s "$PLUGIN_DIR/scripts/AircraftBlackout-ResetFault.sh" "$RESET_SCRIPT"; then
+    echo 'Reset helper name already exists; retaining the existing script.'
+else
+    install -o fpp -g fpp -m 0755 "$PLUGIN_DIR/scripts/AircraftBlackout-ResetFault.sh" "$RESET_SCRIPT"
+fi
 systemctl daemon-reload
 systemctl enable --now fpp-aircraft-blackout.service
 systemctl restart fpp-aircraft-blackout.service
