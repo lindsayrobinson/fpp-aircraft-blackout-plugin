@@ -106,6 +106,7 @@ class Detector:
         self.hazards = set()
         self.clear_since = None
         self.fault_latched = False
+        self.receiver_fault_only = False
         self.fault_active = False
         self.fault_generation = 0
         self.pending_ack = None
@@ -116,9 +117,12 @@ class Detector:
         self.aircraft_counts = dict(received=0, inside=0)
         self.acknowledge_reason = 'Waiting for valid receiver data before acknowledgement is available'
 
-    def fault(self):
+    def fault(self, *, receiver=False):
         if not self.fault_latched:
             self.fault_generation += 1
+            self.receiver_fault_only = receiver and not self.hazards
+        elif not receiver:
+            self.receiver_fault_only = False
         self.fault_latched = True
         self.fault_active = True
         self.clear_since = None
@@ -139,7 +143,8 @@ class Detector:
             raise ValueError('Receiver feed timestamp is stale or ahead of this FPP clock')
         if self.last_feed_now is not None and stamp < self.last_feed_now:
             raise ValueError('Receiver clock moved backwards')
-        if self.last_feed_now != stamp:
+        feed_advanced = self.last_feed_now != stamp
+        if feed_advanced:
             self.last_feed_now, self.last_feed_advance = stamp, mono
         elif mono - self.last_feed_advance >= c['max_feed_age_s']:
             raise ValueError('Receiver feed is frozen')
@@ -200,8 +205,12 @@ class Detector:
             if self.pending_ack == self.fault_generation and not unknown and not active:
                 self.hazards.clear()
                 self.fault_latched = False
+                self.receiver_fault_only = False
+                self.clear_since = None
             self.pending_ack = None
-        blocked = bool(active or unknown or self.hazards or self.fault_latched)
+        recovering_receiver = self.fault_latched and self.receiver_fault_only
+        blocked = bool(active or unknown or self.hazards
+                       or (self.fault_latched and not recovering_receiver))
         if blocked:
             self.clear_since = None
             if active:
@@ -211,11 +220,24 @@ class Detector:
             else:
                 reason = 'Previous fault latched; inspect airspace, then acknowledge to begin the clear delay'
         else:
-            if self.clear_since is None:
-                self.clear_since = mono
-            remaining = max(0, c['clear_delay_s'] - (mono-self.clear_since))
-            blocked = remaining > 0
-            reason = f'Clear hold: {remaining:.0f}s remaining' if blocked else 'No tracked aircraft in exclusion zone'
+            if recovering_receiver and not feed_advanced and self.clear_since is None:
+                blocked = True
+                reason = 'Receiver recovery: waiting for a new feed timestamp'
+            else:
+                if self.clear_since is None:
+                    self.clear_since = mono
+                remaining = max(0, c['clear_delay_s'] - (mono-self.clear_since))
+                blocked = remaining > 0 or (recovering_receiver and not feed_advanced)
+                if remaining > 0:
+                    reason = f'Clear hold: {remaining:.0f}s remaining'
+                elif blocked:
+                    reason = 'Receiver recovery: waiting for a new feed timestamp'
+                else:
+                    reason = 'No tracked aircraft in exclusion zone'
+                    if recovering_receiver:
+                        self.fault_latched = False
+                        self.receiver_fault_only = False
+                        LOG.info('Receiver fault cleared automatically after the clear delay')
         self.can_ack = self.fault_latched and not unknown and not active
         if active:
             self.acknowledge_reason = 'Acknowledgement unavailable while aircraft are inside the exclusion zone'
@@ -338,7 +360,9 @@ class App:
                 receiver_ok = True
             except Exception as exc:
                 self.detector.pending_ack = None
-                self.detector.fault()
+                # Only a receiver failure during operation can recover automatically.
+                self.detector.fault(receiver=self.status.get('receiver_ok', False)
+                                    or self.detector.receiver_fault_only)
                 receiver_ok = False
                 blocked, reason, aircraft = True, 'Receiver fault: '+str(exc), []
             if c['manual_blackout']:

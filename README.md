@@ -15,7 +15,7 @@ Monitor a local ADS-B receiver and continuously override selected moving-head DM
 - Native `modifyChannelData` callback after FPP overlays. Overrides apply on each processed output frame, including sequence playback, while other channels are untouched.
 - Observation mode by default. Receiver faults, stale/unknown positions, startup checks and manual blackout request blackout, but observation mode deliberately does not alter output.
 - Manual blackout persisted across restarts. Releasing it does not bypass automatic detection or the clear hold.
-- Feed loss and unresolved lost tracks latch blackout until the receiver is healthy and an operator acknowledges the fault after checking the airspace. A positively received position outside the zone resolves the track, but the fault latch still requires acknowledgement.
+- A receiver-only fault during operation latches blackout immediately. The monitor automatically clears it after the feed resumes advancing and stays healthy through the full clear delay with no blocking aircraft. Lost-track and other tracking faults latch until acknowledged under the normal airspace and receiver checks.
 - Fresh permission expires after 3 seconds if the monitor stops. The native hook checks expiry on every callback, independently of its background reader.
 - Receiver data stays local to this plugin. Your adsb.im feeder may separately share data according to its own settings.
 
@@ -130,7 +130,7 @@ Keep beams contained in a safe direction and retain an independent blackout cont
 - Compare actual aircraft to receiver coverage in every relevant direction, particularly low-flying traffic. Many distant aircraft on a map do not establish good local coverage.
 - Temporarily enlarge the radius to include a currently tracked aircraft and verify automatic blackout. Restore the assessed radius afterward.
 - Disconnect the receiver network, stop its decoder, reboot it and test a frozen JSON feed. Confirm blackout and fault acknowledgement behaviour.
-- Stop the monitor (`sudo systemctl stop fpp-aircraft-blackout`): the native hook should blackout within 3 seconds of its last permit plus frame timing. Restart it afterward. Healthy receiver recovery still needs acknowledgement after faults.
+- Stop the monitor (`sudo systemctl stop fpp-aircraft-blackout`): the native hook should blackout within 3 seconds of its last permit plus frame timing. Restart it afterward. A fault carried over from a service restart uses the existing acknowledgement checks.
 - Test FPP startup, playlist changes, sequence end, idle output, manual test output, and any other installed channel-modifying plugins or output processors. Confirm nothing later in the output chain restores brightness or changes a nonzero shutter value.
 - Test FPP/network/Falcon failure separately. This plugin cannot transmit new DMX if FPP stops, and cannot change a fixture that holds its last DMX state after a connection failure. Configure and verify controller/fixture loss behaviour and an independent blackout method.
 - Do not treat unplugging the antenna as equivalent to disconnecting the feed: a decoder can serve fresh empty JSON with a failed antenna. This software cannot reliably detect that condition.
