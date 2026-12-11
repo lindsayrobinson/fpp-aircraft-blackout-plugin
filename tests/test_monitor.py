@@ -46,6 +46,42 @@ class DetectionTests(unittest.TestCase):
         self.assertTrue(self.run_feed(feed(stamp=101),1,101))
         self.assertTrue(self.run_feed(feed(stamp=1100),1000,1100))
         self.assertTrue(self.d.fault_latched)
+    def test_receiver_recovery_waits_for_advancing_feed_and_clear_delay(self):
+        self.run_feed(feed(), 0)
+        self.d.fault(receiver=True)
+        self.assertTrue(self.run_feed(feed(), 1, 101))
+        self.assertTrue(self.run_feed(feed(stamp=102), 2, 102))
+        self.assertTrue(self.d.fault_latched)
+        self.assertTrue(self.run_feed(feed(stamp=102), 4, 104))
+        self.assertFalse(self.run_feed(feed(stamp=105), 5, 105))
+        self.assertFalse(self.d.fault_latched)
+
+    def test_receiver_failure_restarts_clear_delay(self):
+        self.run_feed(feed(), 0)
+        self.d.fault(receiver=True)
+        self.assertTrue(self.run_feed(feed(stamp=101), 1, 101))
+        self.d.fault(receiver=True)
+        self.assertTrue(self.run_feed(feed(stamp=103), 3, 103))
+        self.assertTrue(self.run_feed(feed(stamp=104), 4, 104))
+        self.assertFalse(self.run_feed(feed(stamp=105), 5, 105))
+
+    def test_receiver_recovery_leaves_lost_track_latched(self):
+        self.run_feed(feed(plane()), 0)
+        self.d.fault(receiver=True)
+        self.assertTrue(self.run_feed(feed(stamp=101), 1, 101))
+        self.assertTrue(self.run_feed(feed(plane(lon=154), stamp=102), 2, 102))
+        self.assertTrue(self.run_feed(feed(stamp=105), 5, 105))
+        self.assertTrue(self.d.fault_latched)
+
+    def test_aircraft_during_receiver_recovery_restarts_hold(self):
+        self.run_feed(feed(), 0)
+        self.d.fault(receiver=True)
+        self.assertTrue(self.run_feed(feed(stamp=101), 1, 101))
+        self.assertTrue(self.run_feed(feed(plane(), stamp=102), 2, 102))
+        self.assertTrue(self.run_feed(feed(plane(lon=154), stamp=103), 3, 103))
+        self.assertTrue(self.run_feed(feed(stamp=104), 4, 104))
+        self.assertFalse(self.run_feed(feed(stamp=105), 5, 105))
+
     def test_fault_ack_does_not_bypass_current_aircraft(self):
         self.d.fault(); self.d.acknowledge()
         self.assertTrue(self.run_feed(feed(plane())))
@@ -233,6 +269,36 @@ class ConfigTests(unittest.TestCase):
             a=m.App(Path(tmp)/'config',Path(tmp)/'run');c=config();c['manual_blackout']=True;a.save(c)
             b=m.App(Path(tmp)/'config',Path(tmp)/'run')
             self.assertTrue(b.config['manual_blackout'])
+    def test_poll_clears_recovered_receiver_latch_after_delay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = m.App(Path(tmp) / 'config', Path(tmp) / 'run')
+            app.save(config())
+            app.startup_reset_done = True
+
+            def successful_poll(stamp):
+                with (
+                    patch.object(app.opener, 'open') as receiver,
+                    patch.object(m.time, 'time', return_value=stamp),
+                    patch.object(m.time, 'monotonic', return_value=stamp),
+                ):
+                    receiver.return_value.__enter__.return_value.read.return_value = json.dumps(feed(stamp=stamp)).encode()
+                    app.poll()
+
+            successful_poll(100)
+            with patch.object(app.opener, 'open', side_effect=TimeoutError('Receiver timed out')):
+                app.poll()
+            self.assertTrue(app.status['blocked'])
+            self.assertTrue(app.fault_path.exists())
+
+            successful_poll(101)
+            self.assertTrue(app.status['blocked'])
+            self.assertTrue(app.fault_path.exists())
+
+            successful_poll(103)
+            self.assertFalse(app.status['blocked'])
+            self.assertFalse(app.fault_path.exists())
+            self.assertEqual((app.runtime / 'snapshot').read_text().split()[3], '1')
+
     def test_network_failure_revokes_permit(self):
         with tempfile.TemporaryDirectory() as tmp:
             a=m.App(Path(tmp)/'config',Path(tmp)/'run');a.save(config());a.publish(True)
